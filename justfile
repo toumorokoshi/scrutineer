@@ -22,3 +22,7 @@ fix:
 
 setup-toolchain:
     cd toolchain && npm install
+
+install:
+    cargo install --path crates/scrutineer-cli
+    scrutineer compile

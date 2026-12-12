@@ -12,13 +12,26 @@ See [specs/architecture.md](specs/architecture.md) for full details.
 
 ## Quickstart
 
-1. Install the JS componentize toolchain (only needed on `.ts` rule cache misses):
+1. Install the JS componentize toolchain (only needed on `.ts` rule cache misses) and install the release binary + precompiled `.cwasm` cache:
 
 ```bash
 just setup-toolchain
+just install
 ```
 
-2. Run the built-in `doc-comment-requires-code-change` rule against the example diffs:
+Once installed, `scrutineer` resolves `rules/`, `wit/`, `toolchain/`, `sdk/`, and `.scrutineer/cache/` automatically (or via `SCRUTINEER_HOME`), so it can be run from any repository:
+
+```bash
+# Check a PR branch against main using merge-base (three-dot) semantics
+scrutineer check --git main...HEAD --json
+
+# Check explicit before/after file pairs
+scrutineer check --before examples/rust/before.rs --after examples/rust/after.rs
+```
+
+With `--json`, logs are emitted to `stderr` and a clean machine-parseable JSON report (`{ files_checked, rules_run, findings }`) is written to `stdout`.
+
+2. Or run directly via `cargo` during development:
 
 ```bash
 # Rust example (flags `add`, ignores `subtract` where code also changed)

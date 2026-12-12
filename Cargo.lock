@@ -1070,6 +1070,7 @@ dependencies = [
  "rayon",
  "scrutineer-core",
  "scrutineer-wasm",
+ "serde",
  "serde_json",
  "tracing",
  "tracing-subscriber",

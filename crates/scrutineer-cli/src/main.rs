@@ -1,6 +1,8 @@
 mod git_diff;
+mod paths;
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -9,17 +11,22 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use rayon::prelude::*;
 use scrutineer_core::{Finding, LanguageId, compute_file_diff};
-use scrutineer_wasm::{DEFAULT_CACHE_DIR, RuleCompilerConfig, RuleEngine, load_or_compile_rule};
+use scrutineer_wasm::{RuleCompilerConfig, RuleEngine, load_or_compile_rule};
+use serde::Serialize;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::git_diff::{FileDiffInput, load_git_diff_inputs};
+use crate::paths::{detect_scrutineer_home, resolve_assets};
 
-const DEFAULT_RULES_DIR: &str = "rules";
-const DEFAULT_WIT_PATH: &str = "wit/scrutineer.wit";
-const DEFAULT_TOOLCHAIN_SCRIPT: &str = "toolchain/compile-rule.mjs";
-const DEFAULT_SDK_PATH: &str = "sdk/src/index.ts";
 const SUPPORTED_RULE_EXTENSIONS: &[&str] = &["ts", "wasm", "cwasm"];
+
+#[derive(Debug, Serialize)]
+struct CheckReport {
+    files_checked: usize,
+    rules_run: Vec<String>,
+    findings: Vec<Finding>,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -35,11 +42,11 @@ struct Cli {
 enum Commands {
     /// Run rules against a git diff range or explicit before/after file pair.
     Check {
-        /// Rule file or directory containing .ts/.wasm/.cwasm rules.
-        #[arg(long = "rules", default_value = DEFAULT_RULES_DIR)]
+        /// Rule file or directory containing .ts/.wasm/.cwasm rules (defaults to <SCRUTINEER_HOME>/rules).
+        #[arg(long = "rules")]
         rules: Vec<PathBuf>,
 
-        /// Git revision range to inspect (e.g. HEAD~1..HEAD).
+        /// Git revision range to inspect (e.g. HEAD~1..HEAD or main...HEAD).
         #[arg(long)]
         git: Option<String>,
 
@@ -63,40 +70,47 @@ enum Commands {
         #[arg(long)]
         language: Option<String>,
 
-        /// Directory for cached .cwasm files.
-        #[arg(long, default_value = DEFAULT_CACHE_DIR)]
-        cache_dir: PathBuf,
+        /// Directory for cached .cwasm files (defaults to <SCRUTINEER_HOME>/.scrutineer/cache).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
 
-        /// Path to scrutineer.wit.
-        #[arg(long, default_value = DEFAULT_WIT_PATH)]
-        wit: PathBuf,
+        /// Path to scrutineer.wit (defaults to <SCRUTINEER_HOME>/wit/scrutineer.wit).
+        #[arg(long)]
+        wit: Option<PathBuf>,
 
-        /// Path to toolchain/compile-rule.mjs.
-        #[arg(long, default_value = DEFAULT_TOOLCHAIN_SCRIPT)]
-        toolchain: PathBuf,
+        /// Path to toolchain/compile-rule.mjs (defaults to <SCRUTINEER_HOME>/toolchain/compile-rule.mjs).
+        #[arg(long)]
+        toolchain: Option<PathBuf>,
 
-        /// Emit findings as JSON via structured log output.
+        /// Path to SDK entrypoint for cache invalidation (defaults to <SCRUTINEER_HOME>/sdk/src/index.ts).
+        #[arg(long)]
+        sdk: Option<PathBuf>,
+
+        /// Emit machine-parseable JSON report directly to stdout (logs go to stderr).
         #[arg(long)]
         json: bool,
     },
 
     /// Precompile TypeScript/WASM rules into the .cwasm cache.
     Compile {
-        /// Rule files or directories to compile.
-        #[arg(required = true)]
+        /// Rule files or directories to compile (defaults to <SCRUTINEER_HOME>/rules).
         rules: Vec<PathBuf>,
 
-        /// Directory for cached .cwasm files.
-        #[arg(long, default_value = DEFAULT_CACHE_DIR)]
-        cache_dir: PathBuf,
+        /// Directory for cached .cwasm files (defaults to <SCRUTINEER_HOME>/.scrutineer/cache).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
 
-        /// Path to scrutineer.wit.
-        #[arg(long, default_value = DEFAULT_WIT_PATH)]
-        wit: PathBuf,
+        /// Path to scrutineer.wit (defaults to <SCRUTINEER_HOME>/wit/scrutineer.wit).
+        #[arg(long)]
+        wit: Option<PathBuf>,
 
-        /// Path to toolchain/compile-rule.mjs.
-        #[arg(long, default_value = DEFAULT_TOOLCHAIN_SCRIPT)]
-        toolchain: PathBuf,
+        /// Path to toolchain/compile-rule.mjs (defaults to <SCRUTINEER_HOME>/toolchain/compile-rule.mjs).
+        #[arg(long)]
+        toolchain: Option<PathBuf>,
+
+        /// Path to SDK entrypoint for cache invalidation (defaults to <SCRUTINEER_HOME>/sdk/src/index.ts).
+        #[arg(long)]
+        sdk: Option<PathBuf>,
     },
 }
 
@@ -105,6 +119,7 @@ fn init_logging() {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_writer(io::stderr)
         .init();
 }
 
@@ -178,19 +193,24 @@ fn load_pair_diff_input(
     })
 }
 
-fn log_findings(findings: &[Finding], as_json: bool) -> Result<()> {
+fn output_report(report: &CheckReport, as_json: bool) -> Result<()> {
     if as_json {
-        let json = serde_json::to_string_pretty(findings)?;
-        info!("{json}");
+        let mut stdout = io::stdout().lock();
+        serde_json::to_writer_pretty(&mut stdout, report)?;
+        writeln!(stdout)?;
         return Ok(());
     }
 
-    if findings.is_empty() {
-        info!("No issues found.");
+    if report.findings.is_empty() {
+        info!(
+            files_checked = report.files_checked,
+            rules_run = report.rules_run.len(),
+            "No issues found."
+        );
         return Ok(());
     }
 
-    for finding in findings {
+    for finding in &report.findings {
         let line = finding.span.start.row + 1;
         let col = finding.span.start.column + 1;
         warn!(
@@ -207,6 +227,7 @@ fn log_findings(findings: &[Finding], as_json: bool) -> Result<()> {
 
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
+    let home = detect_scrutineer_home();
 
     match cli.command {
         Commands::Compile {
@@ -214,15 +235,17 @@ fn run() -> Result<ExitCode> {
             cache_dir,
             wit,
             toolchain,
+            sdk,
         } => {
+            let assets = resolve_assets(&home, &rules, wit, toolchain, sdk, cache_dir);
             let engine = RuleEngine::new()?;
             let config = RuleCompilerConfig {
-                wit_path: wit,
-                toolchain_script: toolchain,
-                sdk_path: Some(PathBuf::from(DEFAULT_SDK_PATH)),
-                cache_dir,
+                wit_path: assets.wit,
+                toolchain_script: assets.toolchain,
+                sdk_path: Some(assets.sdk),
+                cache_dir: assets.cache_dir,
             };
-            let rule_paths = discover_rule_paths(&rules)?;
+            let rule_paths = discover_rule_paths(&assets.rules)?;
             for rule_path in rule_paths {
                 let compiled = load_or_compile_rule(engine.engine(), &config, &rule_path)?;
                 let meta = engine.rule_meta(&compiled)?;
@@ -246,6 +269,7 @@ fn run() -> Result<ExitCode> {
             cache_dir,
             wit,
             toolchain,
+            sdk,
             json,
         } => {
             let diff_inputs = match (git, before.is_some() || after.is_some()) {
@@ -255,18 +279,24 @@ fn run() -> Result<ExitCode> {
                 (None, false) => bail!("must specify either --git <range> or --before/--after"),
             };
 
+            let assets = resolve_assets(&home, &rules, wit, toolchain, sdk, cache_dir);
             let engine = RuleEngine::new()?;
             let config = RuleCompilerConfig {
-                wit_path: wit,
-                toolchain_script: toolchain,
-                sdk_path: Some(PathBuf::from(DEFAULT_SDK_PATH)),
-                cache_dir,
+                wit_path: assets.wit,
+                toolchain_script: assets.toolchain,
+                sdk_path: Some(assets.sdk),
+                cache_dir: assets.cache_dir,
             };
 
-            let rule_paths = discover_rule_paths(&rules)?;
+            let rule_paths = discover_rule_paths(&assets.rules)?;
             let compiled_rules = rule_paths
                 .iter()
                 .map(|p| load_or_compile_rule(engine.engine(), &config, p))
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let rules_run = compiled_rules
+                .iter()
+                .map(|rule| engine.rule_meta(rule).map(|m| m.id))
                 .collect::<Result<Vec<_>, _>>()?;
 
             let parsed_diffs = diff_inputs
@@ -276,6 +306,8 @@ fn run() -> Result<ExitCode> {
                         .map(Arc::new)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+
+            let files_checked = parsed_diffs.len();
 
             let findings: Vec<Finding> = parsed_diffs
                 .par_iter()
@@ -290,9 +322,15 @@ fn run() -> Result<ExitCode> {
                 .flatten()
                 .collect();
 
-            log_findings(&findings, json)?;
+            let report = CheckReport {
+                files_checked,
+                rules_run,
+                findings,
+            };
 
-            if findings.is_empty() {
+            output_report(&report, json)?;
+
+            if report.findings.is_empty() {
                 Ok(ExitCode::SUCCESS)
             } else {
                 Ok(ExitCode::from(1))

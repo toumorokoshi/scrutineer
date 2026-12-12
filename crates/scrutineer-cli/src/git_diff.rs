@@ -7,6 +7,12 @@ use scrutineer_core::LanguageId;
 const GIT_BINARY: &str = "git";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevRange<'a> {
+    TwoDot { base: &'a str, head: &'a str },
+    ThreeDot { base: &'a str, head: &'a str },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitFileStatus {
     Added,
     Modified,
@@ -29,20 +35,22 @@ pub struct FileDiffInput {
 }
 
 /// Pure parser for `git rev-range` (`base..head` or `base...head`).
-pub fn parse_rev_range(range: &str) -> Result<(&str, &str)> {
-    if let Some((base, head)) = range.split_once("...")
-        && !base.is_empty()
-        && !head.is_empty()
-    {
-        return Ok((base, head));
+pub fn parse_rev_range(range: &str) -> Result<RevRange<'_>> {
+    if let Some((base, head)) = range.split_once("...") {
+        if !base.is_empty() && !head.is_empty() && !head.starts_with('.') {
+            return Ok(RevRange::ThreeDot { base, head });
+        }
+        bail!(
+            "invalid git revision range '{range}': expected '<base>..<head>' or '<base>...<head>'"
+        );
     }
     if let Some((base, head)) = range.split_once("..")
         && !base.is_empty()
         && !head.is_empty()
     {
-        return Ok((base, head));
+        return Ok(RevRange::TwoDot { base, head });
     }
-    bail!("invalid git revision range '{range}': expected '<base>..<head>'");
+    bail!("invalid git revision range '{range}': expected '<base>..<head>' or '<base>...<head>'");
 }
 
 /// Pure parser for `git diff --name-status` stdout.
@@ -81,6 +89,28 @@ pub fn parse_git_name_status(stdout: &str) -> Vec<GitChangedFile> {
         .collect()
 }
 
+fn git_merge_base(repo_dir: &Path, base: &str, head: &str) -> Result<String> {
+    let output = Command::new(GIT_BINARY)
+        .current_dir(repo_dir)
+        .args(["merge-base", base, head])
+        .output()
+        .with_context(|| format!("failed to run git merge-base {base} {head}"))?;
+    if !output.status.success() {
+        bail!(
+            "git merge-base {base} {head} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let sha = String::from_utf8(output.stdout)
+        .context("git merge-base output is not valid UTF-8")?
+        .trim()
+        .to_string();
+    if sha.is_empty() {
+        bail!("git merge-base {base} {head} returned empty commit hash");
+    }
+    Ok(sha)
+}
+
 fn git_show(repo_dir: &Path, rev: &str, path: &str) -> Result<String> {
     let spec = format!("{rev}:{path}");
     let output = Command::new(GIT_BINARY)
@@ -98,11 +128,19 @@ fn git_show(repo_dir: &Path, rev: &str, path: &str) -> Result<String> {
 }
 
 /// IO wrapper: loads changed files from a git revision range.
+/// For three-dot (`base...head`), resolves `git merge-base base head` first so commits
+/// landed on `base` after the branch point are excluded.
 pub fn load_git_diff_inputs(repo_dir: &Path, rev_range: &str) -> Result<Vec<FileDiffInput>> {
-    let (base, head) = parse_rev_range(rev_range)?;
+    let (effective_base, head) = match parse_rev_range(rev_range)? {
+        RevRange::TwoDot { base, head } => (base.to_string(), head.to_string()),
+        RevRange::ThreeDot { base, head } => {
+            (git_merge_base(repo_dir, base, head)?, head.to_string())
+        }
+    };
+
     let output = Command::new(GIT_BINARY)
         .current_dir(repo_dir)
-        .args(["diff", "--name-status", base, head])
+        .args(["diff", "--name-status", &effective_base, &head])
         .output()
         .context("failed to run git diff --name-status")?;
     if !output.status.success() {
@@ -121,15 +159,18 @@ pub fn load_git_diff_inputs(repo_dir: &Path, rev_range: &str) -> Result<Vec<File
             continue;
         };
         let (before, after) = match &entry.status {
-            GitFileStatus::Added => (None, Some(git_show(repo_dir, head, &entry.path)?)),
-            GitFileStatus::Deleted => (Some(git_show(repo_dir, base, &entry.path)?), None),
+            GitFileStatus::Added => (None, Some(git_show(repo_dir, &head, &entry.path)?)),
+            GitFileStatus::Deleted => (
+                Some(git_show(repo_dir, &effective_base, &entry.path)?),
+                None,
+            ),
             GitFileStatus::Modified => (
-                Some(git_show(repo_dir, base, &entry.path)?),
-                Some(git_show(repo_dir, head, &entry.path)?),
+                Some(git_show(repo_dir, &effective_base, &entry.path)?),
+                Some(git_show(repo_dir, &head, &entry.path)?),
             ),
             GitFileStatus::Renamed { old_path } => (
-                Some(git_show(repo_dir, base, old_path)?),
-                Some(git_show(repo_dir, head, &entry.path)?),
+                Some(git_show(repo_dir, &effective_base, old_path)?),
+                Some(git_show(repo_dir, &head, &entry.path)?),
             ),
         };
         inputs.push(FileDiffInput {
@@ -149,9 +190,23 @@ mod tests {
 
     #[test]
     fn parses_rev_range_double_and_triple_dot() {
-        assert_eq!(parse_rev_range("main..HEAD").unwrap(), ("main", "HEAD"));
-        assert_eq!(parse_rev_range("a...b").unwrap(), ("a", "b"));
+        assert_eq!(
+            parse_rev_range("main..HEAD").unwrap(),
+            RevRange::TwoDot {
+                base: "main",
+                head: "HEAD",
+            }
+        );
+        assert_eq!(
+            parse_rev_range("main...feature").unwrap(),
+            RevRange::ThreeDot {
+                base: "main",
+                head: "feature",
+            }
+        );
         assert!(parse_rev_range("HEAD").is_err());
+        assert!(parse_rev_range("..HEAD").is_err());
+        assert!(parse_rev_range("main...").is_err());
     }
 
     #[test]

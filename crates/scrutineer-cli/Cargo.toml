@@ -14,6 +14,7 @@ clap.workspace = true
 rayon.workspace = true
 scrutineer-core = { path = "../scrutineer-core" }
 scrutineer-wasm = { path = "../scrutineer-wasm" }
+serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
