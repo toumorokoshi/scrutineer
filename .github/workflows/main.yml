@@ -24,6 +24,7 @@ permissions:
 
 env:
   BIN_NAME: "scrutineer"
+  GIT_DEFAULT_HASH: sha256
 
 jobs:
   lint:
