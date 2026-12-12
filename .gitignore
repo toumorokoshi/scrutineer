@@ -1,0 +1,7 @@
+/target/
+.scrutineer/
+toolchain/node_modules/
+sdk/node_modules/
+*.cwasm
+*.wasm
+.DS_Store

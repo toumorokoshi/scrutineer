@@ -1,0 +1,19 @@
+[package]
+name = "scrutineer-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "scrutineer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+rayon.workspace = true
+scrutineer-core = { path = "../scrutineer-core" }
+scrutineer-wasm = { path = "../scrutineer-wasm" }
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

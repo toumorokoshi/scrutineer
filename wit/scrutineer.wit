@@ -1,0 +1,137 @@
+package scrutineer:core@0.1.0;
+
+interface types {
+  enum severity {
+    info,
+    warning,
+    error,
+  }
+
+  record point {
+    row: u32,
+    column: u32,
+  }
+
+  record span {
+    start-byte: u32,
+    end-byte: u32,
+    start: point,
+    end: point,
+  }
+
+  record finding {
+    rule-id: string,
+    severity: severity,
+    message: string,
+    file-path: string,
+    span: span,
+  }
+
+  record rule-meta {
+    id: string,
+    description: string,
+    languages: option<list<string>>,
+  }
+}
+
+interface ast {
+  use types.{span};
+
+  record query-capture {
+    name: string,
+    node: node,
+  }
+
+  record query-match {
+    captures: list<query-capture>,
+  }
+
+  resource node {
+    id: func() -> u64;
+    kind: func() -> string;
+    is-named: func() -> bool;
+    text: func() -> string;
+    span: func() -> span;
+    parent: func() -> option<node>;
+    children: func() -> list<node>;
+    named-children: func() -> list<node>;
+    child-by-field: func(name: string) -> option<node>;
+    prev-sibling: func() -> option<node>;
+    next-sibling: func() -> option<node>;
+    query: func(sexpr: string) -> result<list<query-match>, string>;
+  }
+
+  structural-equals: func(a: borrow<node>, b: borrow<node>, ignore-comments: bool) -> bool;
+}
+
+interface semantic {
+  use types.{span};
+  use ast.{node};
+
+  enum symbol-kind {
+    function,
+    method,
+    type-def,
+    variable,
+    import-decl,
+  }
+
+  enum change-kind {
+    added,
+    removed,
+    modified,
+    unchanged,
+  }
+
+  record comment-block {
+    text: string,
+    normalized: string,
+    span: span,
+  }
+
+  resource symbol {
+    kind: func() -> symbol-kind;
+    name: func() -> string;
+    qualified-name: func() -> string;
+    doc-comment: func() -> option<comment-block>;
+    signature-nodes: func() -> list<node>;
+    body: func() -> option<node>;
+    raw-node: func() -> node;
+  }
+
+  record symbol-diff {
+    kind: symbol-kind,
+    change: change-kind,
+    before: option<symbol>,
+    after: option<symbol>,
+    doc-changed: bool,
+    signature-changed: bool,
+    body-changed: bool,
+  }
+}
+
+interface diff {
+  use ast.{node};
+  use semantic.{symbol-diff};
+
+  resource file-diff {
+    path: func() -> string;
+    language: func() -> string;
+    before-root: func() -> option<node>;
+    after-root: func() -> option<node>;
+    symbol-diffs: func() -> list<symbol-diff>;
+  }
+}
+
+world rule-world {
+  import types;
+  import ast;
+  import semantic;
+  import diff;
+
+  use types.{finding, rule-meta};
+  use diff.{file-diff};
+
+  export meta: func() -> rule-meta;
+  export check: func(file: borrow<file-diff>) -> list<finding>;
+}
