@@ -1,0 +1,177 @@
+name: Build and Release
+
+on:
+  push:
+    branches: ["*"]
+    tags: ["*"]
+  pull_request:
+    branches: ["main"]
+  release:
+    types: [published]
+  workflow_run:
+    workflows: ["Release-plz"]
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish assets for"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BIN_NAME: "scrutineer"
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  check:
+    name: Check release
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+          fetch-depth: 0
+      - id: check
+        run: |
+          SHOULD_RUN="true"
+          RELEASE_TAG=""
+
+          if [[ "${{ github.event_name }}" == "workflow_run" ]]; then
+            if [[ "${{ github.event.workflow_run.conclusion }}" != "success" ]]; then
+              echo "Upstream workflow failed. Skipping."
+              SHOULD_RUN="false"
+            else
+              # In workflow_run, only run if a release tag was created on the head commit
+              RELEASE_TAG=$(git tag --points-at HEAD | grep '^v[0-9]' | head -n1 || true)
+              if [[ -z "$RELEASE_TAG" ]]; then
+                echo "No release tag found on HEAD. Skipping."
+                SHOULD_RUN="false"
+              else
+                echo "Found release tag on HEAD: $RELEASE_TAG"
+              fi
+            fi
+          elif [[ "${{ github.event_name }}" == "release" ]]; then
+            RELEASE_TAG="${{ github.event.release.tag_name }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            RELEASE_TAG="${{ github.ref_name }}"
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RELEASE_TAG="${{ inputs.tag }}"
+            if [[ -z "$RELEASE_TAG" ]]; then
+              RELEASE_TAG=$(git tag --points-at HEAD | grep '^v[0-9]' | head -n1 || true)
+            fi
+          fi
+
+          echo "should_run=$SHOULD_RUN" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "Decision: should_run=$SHOULD_RUN, release_tag=$RELEASE_TAG"
+
+  build:
+    name: ${{ matrix.platform.os_name }} with rust ${{ matrix.toolchain }}
+    needs: check
+    if: needs.check.outputs.should_run == 'true'
+    runs-on: ${{ matrix.platform.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - os_name: Linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            name: scrutineer-linux-x86_64
+          - os_name: Linux-aarch64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            name: scrutineer-linux-aarch64
+            # Cross container lacks Node.js for toolchain/compile-rule.mjs integration tests.
+            skip_tests: true
+          - os_name: macOS-x86_64
+            os: macOS-latest
+            target: x86_64-apple-darwin
+            name: scrutineer-darwin-x86_64
+          - os_name: macOS-aarch64
+            os: macOS-latest
+            target: aarch64-apple-darwin
+            name: scrutineer-darwin-aarch64
+            # actions-rust-cross does not support running tests on aarch64-apple-darwin.
+            skip_tests: true
+        toolchain:
+          - stable
+          - beta
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+      - name: Install musl-tools on Linux
+        run: sudo apt-get update --yes && sudo apt-get install --yes musl-tools
+        if: contains(matrix.platform.target, 'musl')
+      - name: Setup Node.js
+        if: ${{ !matrix.platform.skip_tests }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: toolchain/package-lock.json
+      - name: Install JS rule toolchain
+        if: ${{ !matrix.platform.skip_tests }}
+        run: cd toolchain && npm ci
+      - name: Build binary
+        uses: houseabsolute/actions-rust-cross@v0.0.12
+        with:
+          command: "build"
+          target: ${{ matrix.platform.target }}
+          toolchain: ${{ matrix.toolchain }}
+          args: "--locked --release"
+          strip: true
+      - name: Run tests
+        uses: houseabsolute/actions-rust-cross@v0
+        with:
+          command: "test"
+          target: ${{ matrix.platform.target }}
+          toolchain: ${{ matrix.toolchain }}
+          args: "--locked --release"
+        if: ${{ !matrix.platform.skip_tests }}
+      - name: Package artifacts
+        if: needs.check.outputs.release_tag != '' && matrix.toolchain == 'stable'
+        run: |
+          PKG_DIR="dist/${{ matrix.platform.name }}"
+          mkdir -p "$PKG_DIR/toolchain"
+          cp "target/${{ matrix.platform.target }}/release/${{ env.BIN_NAME }}" "$PKG_DIR/"
+          cp -R rules wit sdk "$PKG_DIR/"
+          cp toolchain/compile-rule.mjs toolchain/package.json toolchain/package-lock.json "$PKG_DIR/toolchain/"
+          cp README.md LICENSE "$PKG_DIR/"
+
+          tar -C dist -czf "${{ matrix.platform.name }}.tar.gz" "${{ matrix.platform.name }}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${{ matrix.platform.name }}.tar.gz" > "${{ matrix.platform.name }}.tar.gz.sha256"
+          else
+            shasum -a 256 "${{ matrix.platform.name }}.tar.gz" > "${{ matrix.platform.name }}.tar.gz.sha256"
+          fi
+      - name: Upload artifacts to GitHub Release
+        if: needs.check.outputs.release_tag != '' && matrix.toolchain == 'stable'
+        run: |
+          gh release upload "${{ needs.check.outputs.release_tag }}" \
+            "${{ matrix.platform.name }}.tar.gz" \
+            "${{ matrix.platform.name }}.tar.gz.sha256" \
+            --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

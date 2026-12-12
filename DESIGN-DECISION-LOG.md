@@ -14,3 +14,8 @@
 - **Clean JSON `stdout`**: Routed `tracing_subscriber` output to `stderr` and wrote raw JSON (`{ files_checked, rules_run, findings }`) directly to `stdout` when `--json` is passed so callers can parse output reliably and distinguish "0 findings on N files" from "0 supported files".
 - **Three-Dot Merge-Base Diffing**: Distinguished `base..head` (two-dot) from `base...head` (three-dot) in `git_diff.rs`, resolving `git merge-base base head` for three-dot ranges so unrelated commits on `base` are excluded from PR reviews.
 - **Release Install Recipe**: Added `just install` (`cargo install --path crates/scrutineer-cli && scrutineer compile`) to put an optimized binary on `PATH` with a prewarmed `.cwasm` cache.
+
+## 2026-12-12: Release Process via `release-plz` and GitHub Actions
+
+- **Single GitHub Release per Workspace Bump**: Configured `release-plz.toml` with `publish = false` (GitHub Releases only for now) and disabled per-crate tags/releases on `scrutineer-core` and `scrutineer-wasm`, leaving `scrutineer-cli` to emit a single `v{{ version }}` tag and GitHub Release.
+- **Cross-Platform CI & Bundled Runtime Assets**: Added `.github/workflows/release-plz.yml` and `.github/workflows/main.yml` modeled on `toumorokoshi/tome`, running `rustfmt`/`clippy` lints, cross-building/testing across Linux (`x86_64`/`aarch64` musl) and macOS (`x86_64`/`aarch64`), and packaging `scrutineer` alongside `rules/`, `wit/`, `sdk/`, and `toolchain/` (`compile-rule.mjs`, `package.json`, `package-lock.json`, excluding host-specific `node_modules`) so `detect_scrutineer_home()` resolves all assets relative to the extracted binary.

@@ -1,0 +1,25 @@
+[workspace]
+# Disable publishing to crates.io for now
+publish = false
+# Disable public API breaking change checks against crates.io
+semver_check = false
+# Enable automatic creation of GitHub releases with changelog notes
+git_release_enable = true
+
+# Only create a single git tag and GitHub release for the CLI package
+[[package]]
+name = "scrutineer-core"
+git_release_enable = false
+git_tag_enable = false
+
+[[package]]
+name = "scrutineer-wasm"
+git_release_enable = false
+git_tag_enable = false
+
+[[package]]
+name = "scrutineer-cli"
+git_release_enable = true
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_name = "v{{ version }}"
