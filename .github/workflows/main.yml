@@ -50,8 +50,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+          # actions/checkout@v4 treats 64-char SHA-256 hashes as branch/tag names, so check out
+          # the branch first and switch to workflow_run.head_sha explicitly when present.
+          ref: ${{ github.event.workflow_run.head_branch || github.ref }}
           fetch-depth: 0
+      - name: Checkout workflow_run commit
+        if: github.event_name == 'workflow_run'
+        run: git checkout "${{ github.event.workflow_run.head_sha }}"
       - id: check
         run: |
           SHOULD_RUN="true"
@@ -121,7 +126,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+          ref: ${{ needs.check.outputs.release_tag || github.event.workflow_run.head_branch || github.ref }}
+          fetch-depth: 0
+      - name: Checkout workflow_run commit
+        if: github.event_name == 'workflow_run' && needs.check.outputs.release_tag == ''
+        run: git checkout "${{ github.event.workflow_run.head_sha }}"
       - name: Install musl-tools on Linux
         run: sudo apt-get update --yes && sudo apt-get install --yes musl-tools
         if: contains(matrix.platform.target, 'musl')
